@@ -1,0 +1,27 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff check
+        entry: ruff check
+        language: system
+        types: [python]
+
+      - id: zsh-syntax
+        name: zsh syntax check
+        entry: zsh -n
+        language: system
+        files: ^(openstack\.plugin\.zsh|demo/mock-openstack\.sh)$
+
+      - id: shellcheck
+        name: shellcheck
+        entry: shellcheck --shell=bash --severity=warning
+        language: system
+        files: ^openstack\.plugin\.zsh$
+
+      - id: unittest
+        name: python & zsh tests
+        entry: python3 -m unittest discover -s tests
+        language: system
+        pass_filenames: false
+        files: ^(op-helper\.py|openstack\.plugin\.zsh|tests/.*\.py)$

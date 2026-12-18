@@ -19,17 +19,25 @@ def _find(env_var, name):
     """Resolves an openstacksdk config file: env var, then ./, ~/.config/openstack/, /etc/openstack/."""
     env_path = os.environ.get(env_var)
     if env_path and os.path.isfile(env_path):
-        return env_path
+        return os.path.abspath(env_path)
     for d in (".", os.path.expanduser("~/.config/openstack"), "/etc/openstack"):
         path = os.path.join(d, name)
         if os.path.isfile(path):
-            return path
+            return os.path.abspath(path)
     return None
+
 
 def get_config_paths():
     """clouds.yaml plus secure.yaml, the two files openstacksdk merges (secure.yaml wins)."""
-    return [p for p in (_find("OS_CLIENT_CONFIG_FILE", "clouds.yaml"),
-                        _find("OS_CLIENT_SECURE_FILE", "secure.yaml")) if p]
+    return [
+        p
+        for p in (
+            _find("OS_CLIENT_CONFIG_FILE", "clouds.yaml"),
+            _find("OS_CLIENT_SECURE_FILE", "secure.yaml"),
+        )
+        if p
+    ]
+
 
 def _merge(base, over):
     """Deep merge like openstacksdk: a same-name cloud in secure.yaml overrides field by field."""
@@ -38,21 +46,57 @@ def _merge(base, over):
         out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
     return out
 
+
+_SAFE_CLOUD_FIELDS = ("auth_type", "region_name", "identity_api_version", "interface")
+_SAFE_AUTH_FIELDS = (
+    "auth_url",
+    "project_name",
+    "project_domain_name",
+    "username",
+    "application_credential_id",
+)
+
+
+def _sanitize_clouds(raw_clouds):
+    """Keeps only non-sensitive display fields so secrets never reach the cache."""
+    if not isinstance(raw_clouds, dict):
+        return {}
+
+    sanitized = {}
+    for name, cfg in raw_clouds.items():
+        if not isinstance(cfg, dict):
+            sanitized[str(name)] = {"auth": {}}
+            continue
+
+        entry = {k: cfg[k] for k in _SAFE_CLOUD_FIELDS if cfg.get(k) is not None}
+        raw_auth = cfg.get("auth")
+        if isinstance(raw_auth, dict):
+            entry["auth"] = {
+                k: raw_auth[k] for k in _SAFE_AUTH_FIELDS if raw_auth.get(k) is not None
+            }
+        else:
+            entry["auth"] = {}
+        sanitized[str(name)] = entry
+    return sanitized
+
 def _read_cache(path, mtime):
     """Returns cached clouds dict if the cache matches the source files' paths+mtimes."""
     try:
         with open(CACHE_FILE) as f:
             cache = json.load(f)
         if cache.get("source") == path and cache.get("mtime") == mtime:
-            return cache.get("clouds", {})
+            clouds = cache.get("clouds")
+            if isinstance(clouds, dict):
+                return clouds
     except (OSError, ValueError):
         # Corrupt/missing cache is just a cache miss, not a real error —
         # load_clouds() falls back to re-reading and rewriting it below.
         pass  # noqa: S110
     return None
 
+
 def _write_cache(path, mtime, clouds):
-    """Writes the cache with owner-only permissions (clouds.yaml may hold secrets)."""
+    """Writes the sanitized cache with owner-only permissions."""
     try:
         os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
         fd = os.open(CACHE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -63,6 +107,7 @@ def _write_cache(path, mtime, clouds):
         # non-JSON-serializable YAML value like a date) shouldn't break
         # cloud lookups, which don't depend on the cache existing.
         pass  # noqa: S110
+
 
 def load_clouds():
     """Loads clouds.yaml + secure.yaml, cached by the files' paths and mtimes."""
@@ -75,17 +120,29 @@ def load_clouds():
     if cached is not None:
         return cached
 
-    clouds = {}
+    merged = {}
+    had_error = False
     for path in paths:
         try:
             with open(path) as f:
-                data = yaml.safe_load(f) or {}
-            clouds = _merge(clouds, data.get("clouds") or {})
+                data = yaml.safe_load(f)
+            raw_clouds = data.get("clouds") if isinstance(data, dict) else {}
+            if isinstance(raw_clouds, dict):
+                merged = _merge(merged, raw_clouds)
         except (OSError, yaml.YAMLError) as e:
+            had_error = True
             print(f"⚠️  Failed to read {path}: {e}", file=sys.stderr)
 
-    _write_cache(paths, mtimes, clouds)
+    clouds = _sanitize_clouds(merged)
+    if not had_error:
+        _write_cache(paths, mtimes, clouds)
     return clouds
+
+
+def _str_field(mapping, key, default="N/A"):
+    value = mapping.get(key) if isinstance(mapping, dict) else None
+    return default if value is None else str(value)
+
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -104,8 +161,8 @@ def main():
         if not cloud_name:
             sys.exit(0)
 
-        cloud = clouds.get(cloud_name, {})
-        auth = cloud.get("auth", {})
+        cloud = clouds.get(cloud_name) or {}
+        auth = cloud.get("auth") or {}
 
         CYAN = "\033[1;36m"
         YELLOW = "\033[1;33m"
@@ -116,14 +173,15 @@ def main():
         BOLD = "\033[1m"
         DIM = "\033[2m"
 
-        auth_url = auth.get("auth_url", "N/A")
-        project = auth.get("project_name", auth.get("project_domain_name", "N/A"))
-        user = auth.get("username", "N/A")
-        app_id = auth.get("application_credential_id", "")
-        auth_type = cloud.get("auth_type", "password" if user != "N/A" else "v3applicationcredential")
-        region = cloud.get("region_name", "N/A")
-        version = cloud.get("identity_api_version", "3")
-        interface = cloud.get("interface", "public")
+        auth_url = _str_field(auth, "auth_url", "N/A")
+        project = _str_field(auth, "project_name", _str_field(auth, "project_domain_name", "N/A"))
+        user = _str_field(auth, "username", "N/A")
+        app_id = _str_field(auth, "application_credential_id", "")
+        default_auth_type = "password" if user != "N/A" else "v3applicationcredential"
+        auth_type = _str_field(cloud, "auth_type", default_auth_type)
+        region = _str_field(cloud, "region_name", "N/A")
+        version = _str_field(cloud, "identity_api_version", "3")
+        interface = _str_field(cloud, "interface", "public")
 
         print(f"\n{CYAN}󱇩 OpenStack Cloud Details{RESET}")
         print(f"{DIM}{'─' * 46}{RESET}")
@@ -142,12 +200,13 @@ def main():
 
     elif cmd == "who":
         cloud_name = target or os.environ.get("OS_CLOUD", "")
-        cloud = clouds.get(cloud_name, {})
-        auth = cloud.get("auth", {})
-        print(f"🌐 Auth URL : {auth.get('auth_url', 'N/A')}")
-        print(f"📁 Project  : {auth.get('project_name', auth.get('project_domain_name', 'N/A'))}")
-        print(f"👤 User     : {auth.get('username', 'AppCredential')}")
-        print(f"📍 Region   : {cloud.get('region_name', 'N/A')}")
+        cloud = clouds.get(cloud_name) or {}
+        auth = cloud.get("auth") or {}
+        project = _str_field(auth, "project_name", _str_field(auth, "project_domain_name", "N/A"))
+        print(f"🌐 Auth URL : {_str_field(auth, 'auth_url', 'N/A')}")
+        print(f"📁 Project  : {project}")
+        print(f"👤 User     : {_str_field(auth, 'username', 'AppCredential')}")
+        print(f"📍 Region   : {_str_field(cloud, 'region_name', 'N/A')}")
 
     elif cmd == "list-table":
         paths = " + ".join(get_config_paths()) or "no clouds.yaml"
@@ -155,10 +214,14 @@ def main():
         print(f"{'CLOUD NAME':32s} | {'PROJECT / ID':28s} | {'USER':20s} | {'AUTH URL':35s}")
         print("-" * 125)
         for name, cfg in clouds.items():
-            auth = cfg.get("auth", {})
-            proj = auth.get("project_name", auth.get("application_credential_id", "N/A"))
-            user = auth.get("username", "AppCredential")
-            url = auth.get("auth_url", "N/A")
+            auth = (cfg or {}).get("auth") or {}
+            proj = _str_field(
+                auth,
+                "project_name",
+                _str_field(auth, "application_credential_id", "N/A"),
+            )
+            user = _str_field(auth, "username", "AppCredential")
+            url = _str_field(auth, "auth_url", "N/A")
             print(f"{name:32s} | {proj:28s} | {user:20s} | {url:35s}")
 
 if __name__ == "__main__":

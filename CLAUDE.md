@@ -6,7 +6,7 @@ Context for Claude Code (or any AI assistant) working on this repo.
 
 An Oh My Zsh plugin for OpenStack CLI workflows: cloud switching via
 `fzf`, venv auto-activation, SSH/console VM helpers, an auth health
-check, and ~25 short aliases for `openstack` subcommands. A personal
+check, and 100 short aliases for `openstack` subcommands. A personal
 project (built for the author's own daily workflow, then open-sourced),
 MIT licensed.
 
@@ -63,26 +63,18 @@ MIT licensed.
 
 ## Testing without a real OpenStack backend
 
-There's no test suite. The pattern used throughout this project's
-history is to override `openstack`, `ssh`, and `fzf` as shell functions
-inline in a throwaway `zsh -c "..."` invocation, to dry-run plugin logic
-deterministically without touching a real cloud, e.g.:
+Automated tests live in `tests/` (`unittest`, no extra dependencies beyond `PyYAML` and `zsh`):
 
-    zsh -c '
-        source openstack.plugin.zsh
-        OS_CLOUD=test-cloud
-        openstack() { echo "[{\"Name\":\"vm1\",\"Status\":\"ACTIVE\",\"Networks\":\"external=203.0.113.42\"}]"; return 0; }
-        fzf() { cat | head -1; }
-        ops-ssh
-    '
+    python3 -m unittest discover -s tests -v
+
+They test `op-helper.py` against temporary `clouds.yaml` fixtures and exercise `openstack.plugin.zsh` in isolated `zsh -c` subprocesses with mocked `openstack`, `ssh`, and `fzf`.
 
 `demo/mock-openstack.sh` is a reusable version of the same idea, used
 for the VHS recording.
 
-Sanity checks to run before committing:
+Sanity checks to run before committing (also wired into `.pre-commit-config.yaml` and CI):
 
-    zsh -n openstack.plugin.zsh
-    python3 -c "import ast; ast.parse(open('op-helper.py').read())"
+    pre-commit run --all-files
 
 ## Do not commit
 

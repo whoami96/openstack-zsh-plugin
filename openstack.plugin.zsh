@@ -6,19 +6,22 @@
 
 alias op='openstack'
 
-# --- Resolve helper script path ---
+# --- Resolve helper script & venv paths ---
 _openstack_plugin_helper="${0:A:h}/op-helper.py"
+_openstack_plugin_venv() {
+    echo "${OPENSTACK_PLUGIN_VENV:-$HOME/.config/openstack/.venv}"
+}
 
 # --- Dependency checks (run once when the plugin loads) ---
 if ! command -v python3 >/dev/null 2>&1; then
     print -u2 "⚠️  openstack-zsh-plugin: python3 not found — most commands will not work."
 elif ! python3 -c "import yaml" >/dev/null 2>&1; then
-    print -u2 "⚠️  openstack-zsh-plugin: PyYAML not installed — run 'pip install pyyaml' (in the venv used by this plugin)."
+    print -u2 "⚠️  openstack-zsh-plugin: PyYAML not installed — run 'pip install pyyaml' for system python3."
 fi
 if ! command -v fzf >/dev/null 2>&1; then
     print -u2 "⚠️  openstack-zsh-plugin: fzf not found — interactive selectors (openv, ops-ssh, ops-console) will not work."
 fi
-if ! command -v openstack >/dev/null 2>&1 && [[ ! -f "$HOME/.config/openstack/.venv/bin/activate" ]]; then
+if ! command -v openstack >/dev/null 2>&1 && [[ ! -f "$(_openstack_plugin_venv)/bin/activate" ]]; then
     print -u2 "⚠️  openstack-zsh-plugin: 'openstack' CLI not found — install python-openstackclient, or set up the venv (openv) that is expected to provide it."
 fi
 
@@ -307,7 +310,8 @@ openv() {
         return 0
     fi
 
-    local OS_VENV="$HOME/.config/openstack/.venv"
+    local os_venv
+    os_venv="$(_openstack_plugin_venv)"
     local target_cloud="$1"
     local selected_cloud=""
 
@@ -315,7 +319,7 @@ openv() {
     if [[ -n "$target_cloud" ]]; then
         # Safe check using sys.argv[2] in helper script (prevents code injection)
         local exists
-        exists=$(python3 "$_openstack_plugin_helper" check-key "$target_cloud" 2>/dev/null)
+        exists=$(python3 "$_openstack_plugin_helper" check-key "$target_cloud")
         if [[ "$exists" == "True" ]]; then
             selected_cloud="$target_cloud"
         else
@@ -323,7 +327,7 @@ openv() {
             return 1
         fi
     else
-        selected_cloud=$(python3 "$_openstack_plugin_helper" list-keys 2>/dev/null | \
+        selected_cloud=$(python3 "$_openstack_plugin_helper" list-keys | \
             fzf --height 60% --reverse --cycle --border rounded \
                 --prompt="󱇩 Select OpenStack Cloud: " \
                 --preview "python3 '$_openstack_plugin_helper' preview {}" \
@@ -336,25 +340,33 @@ openv() {
         return 0
     fi
 
-    # 3. Deactivate any existing non-openstack venv first to prevent PATH pollution
-    if [[ -n "$VIRTUAL_ENV" && "$VIRTUAL_ENV" != "$OS_VENV" ]]; then
-        if command -v deactivate >/dev/null 2>&1; then
-            deactivate
+    # 3. Activate OS venv if present; otherwise allow a globally installed `openstack` CLI
+    if [[ -f "$os_venv/bin/activate" ]]; then
+        # Deactivate any existing non-openstack venv first to prevent PATH pollution
+        if [[ -n "$VIRTUAL_ENV" && "$VIRTUAL_ENV" != "$os_venv" ]]; then
+            if command -v deactivate >/dev/null 2>&1; then
+                deactivate
+            fi
         fi
-    fi
 
-    # 4. Activate OS_VENV ONLY AFTER successful cloud selection
-    if [[ "$VIRTUAL_ENV" != "$OS_VENV" ]]; then
-        if [[ -f "$OS_VENV/bin/activate" ]]; then
+        if [[ "$VIRTUAL_ENV" != "$os_venv" ]]; then
+            if [[ -n "${VIRTUAL_ENV_DISABLE_PROMPT+x}" ]]; then
+                _openstack_had_venv_disable_prompt=1
+                _openstack_prev_venv_disable_prompt="$VIRTUAL_ENV_DISABLE_PROMPT"
+            else
+                _openstack_had_venv_disable_prompt=0
+                _openstack_prev_venv_disable_prompt=""
+            fi
             export VIRTUAL_ENV_DISABLE_PROMPT=1
-            source "$OS_VENV/bin/activate"
-        else
-            echo "󱄊 Error: Virtual environment not found at $OS_VENV. Run: uv venv $OS_VENV --python 3.12"
-            return 1
+            # shellcheck disable=SC1091
+            source "$os_venv/bin/activate"
         fi
+    elif ! command -v openstack >/dev/null 2>&1; then
+        echo "󱄊 Error: Neither 'openstack' CLI nor virtual environment at $os_venv was found. Run: uv venv $os_venv --python 3.12"
+        return 1
     fi
 
-    # 5. Set OS_CLOUD environment variable
+    # 4. Set OS_CLOUD environment variable
     export OS_CLOUD="$selected_cloud"
     echo "󱇩 Active OpenStack Cloud: $OS_CLOUD"
 }
@@ -374,8 +386,16 @@ compdef _openv_complete openv 2>/dev/null
 
 # --- Deactivate OpenStack Environment ---
 opexit() {
-    if command -v deactivate >/dev/null 2>&1; then
+    local os_venv
+    os_venv="$(_openstack_plugin_venv)"
+    if [[ "$VIRTUAL_ENV" == "$os_venv" ]] && command -v deactivate >/dev/null 2>&1; then
         deactivate
+        if [[ "${_openstack_had_venv_disable_prompt:-0}" == "1" ]]; then
+            export VIRTUAL_ENV_DISABLE_PROMPT="$_openstack_prev_venv_disable_prompt"
+        else
+            unset VIRTUAL_ENV_DISABLE_PROMPT
+        fi
+        unset _openstack_had_venv_disable_prompt _openstack_prev_venv_disable_prompt
     fi
     unset OS_CLOUD
     echo "󱇩 OpenStack environment cleared."
@@ -394,7 +414,7 @@ opwho() {
     echo "🐍 Active Venv   : ${VIRTUAL_ENV:-None}"
     echo ""
 
-    python3 "$_openstack_plugin_helper" who "$OS_CLOUD" 2>/dev/null
+    python3 "$_openstack_plugin_helper" who "$OS_CLOUD"
 }
 alias opstatus='opwho'
 
@@ -417,7 +437,7 @@ opcheck() {
 
 # --- List all configured OpenStack clouds ---
 opls() {
-    python3 "$_openstack_plugin_helper" list-table 2>/dev/null
+    python3 "$_openstack_plugin_helper" list-table
 }
 alias opclouds='opls'
 
@@ -438,10 +458,18 @@ ops-ssh() {
     while (( $# )); do
         case "$1" in
             -i)
+                if (( $# < 2 )); then
+                    echo "⚠️  Option -i requires an argument." >&2
+                    return 1
+                fi
                 identity_file="$2"
                 shift 2
                 ;;
             -p)
+                if (( $# < 2 )); then
+                    echo "⚠️  Option -p requires an argument." >&2
+                    return 1
+                fi
                 port="$2"
                 shift 2
                 ;;
@@ -492,7 +520,7 @@ try:
             public_ips = [ip for ip in ips if not (ip.startswith('10.') or ip.startswith('192.168.') or (ip.startswith('172.') and 16 <= int(ip.split('.')[1]) <= 31))]
             best_ip = public_ips[0] if public_ips else ips[-1]
         print(f'{name:32s} | {status:10s} | {best_ip}')
-except Exception as e:
+except (json.JSONDecodeError, TypeError, ValueError):
     pass
 " <<< "$raw_json" | fzf --height 50% --reverse --cycle --border rounded --prompt="󰢹 Select Server to SSH (${ssh_user}@...): ")
 
@@ -550,7 +578,7 @@ try:
         name = s.get('Name', 'N/A')
         status = s.get('Status', 'N/A')
         print(f'{name:35s} | {status}')
-except Exception as e:
+except (json.JSONDecodeError, TypeError, ValueError):
     pass
 " <<< "$raw_json" | fzf --height 50% --reverse --cycle --border rounded --prompt="󰢹 Select Server for Console URL: ")
 

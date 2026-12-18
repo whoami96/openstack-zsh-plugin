@@ -4,3 +4,7 @@
 # every rule enabled by default), so relying on it silently breaks CI
 # on unrelated ruff upgrades.
 select = ["E4", "E7", "E9", "F", "I", "BLE", "S"]
+
+[lint.per-file-ignores]
+# Test helpers invoke the plugin and op-helper.py via subprocess.
+"tests/*.py" = ["S603", "S607"]
