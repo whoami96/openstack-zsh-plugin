@@ -31,7 +31,7 @@ An interactive, feature-rich **Oh My Zsh** plugin for managing **OpenStack** CLI
 ## ✅ Requirements
 
 - **zsh** with [Oh My Zsh](https://ohmyz.sh/)
-- **python3** with the [`PyYAML`](https://pypi.org/project/PyYAML/) package installed (`pip install pyyaml`)
+- **python3** with [`PyYAML`](https://pypi.org/project/PyYAML/) (installed automatically in the `~/.config/openstack/.venv` virtualenv as a dependency of `python-openstackclient`, or via `pip install pyyaml` if using a global `openstack` CLI)
 - **[fzf](https://github.com/junegunn/fzf)** for the interactive selectors (`openv`, `ops-ssh`, `ops-console`)
 - **[python-openstackclient](https://docs.openstack.org/python-openstackclient/)** (the `openstack` CLI) configured with a `clouds.yaml` (default: `~/.config/openstack/clouds.yaml`, or set `OS_CLIENT_CONFIG_FILE`); an optional `secure.yaml` next to it (or `OS_CLIENT_SECURE_FILE`) is merged in, same-name clouds overridden field by field
 - **ssh** on `PATH` for `ops-ssh`

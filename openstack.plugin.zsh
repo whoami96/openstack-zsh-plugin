@@ -6,18 +6,29 @@
 
 alias op='openstack'
 
-# --- Resolve helper script & venv paths ---
+# --- Resolve helper script, venv & python paths ---
 _openstack_plugin_helper="${0:A:h}/op-helper.py"
 _openstack_plugin_venv() {
     echo "${OPENSTACK_PLUGIN_VENV:-$HOME/.config/openstack/.venv}"
 }
+_openstack_plugin_python() {
+    local os_venv
+    os_venv="$(_openstack_plugin_venv)"
+    if [[ -x "$os_venv/bin/python3" ]]; then
+        echo "$os_venv/bin/python3"
+    else
+        echo "python3"
+    fi
+}
 
 # --- Dependency checks (run once when the plugin loads) ---
-if ! command -v python3 >/dev/null 2>&1; then
+_openstack_init_py="$(_openstack_plugin_python)"
+if ! command -v "$_openstack_init_py" >/dev/null 2>&1; then
     print -u2 "⚠️  openstack-zsh-plugin: python3 not found — most commands will not work."
-elif ! python3 -c "import yaml" >/dev/null 2>&1; then
-    print -u2 "⚠️  openstack-zsh-plugin: PyYAML not installed — run 'pip install pyyaml' for system python3."
+elif ! "$_openstack_init_py" -c "import yaml" >/dev/null 2>&1; then
+    print -u2 "⚠️  openstack-zsh-plugin: PyYAML not installed — run 'pip install pyyaml' (in $(_openstack_plugin_venv) or system python3)."
 fi
+unset _openstack_init_py
 if ! command -v fzf >/dev/null 2>&1; then
     print -u2 "⚠️  openstack-zsh-plugin: fzf not found — interactive selectors (openv, ops-ssh, ops-console) will not work."
 fi
@@ -303,6 +314,18 @@ ophelp() {
     echo "${DIM}Full docs: README.md${RESET}"
 }
 
+_openstack_deactivate_venv() {
+    if command -v deactivate >/dev/null 2>&1; then
+        deactivate
+    fi
+    if [[ "${_openstack_had_venv_disable_prompt:-0}" == "1" ]]; then
+        export VIRTUAL_ENV_DISABLE_PROMPT="$_openstack_prev_venv_disable_prompt"
+    else
+        unset VIRTUAL_ENV_DISABLE_PROMPT
+    fi
+    unset _openstack_had_venv_disable_prompt _openstack_prev_venv_disable_prompt
+}
+
 # --- 8. Activate OpenStack VirtualEnv & Select Cloud ---
 openv() {
     if [[ "$1" == "--help" || "$1" == "-h" ]]; then
@@ -314,33 +337,10 @@ openv() {
     os_venv="$(_openstack_plugin_venv)"
     local target_cloud="$1"
     local selected_cloud=""
+    local activated_venv=0
 
-    # 1. Select cloud FIRST (via argument or interactively through fzf)
-    if [[ -n "$target_cloud" ]]; then
-        # Safe check using sys.argv[2] in helper script (prevents code injection)
-        local exists
-        exists=$(python3 "$_openstack_plugin_helper" check-key "$target_cloud")
-        if [[ "$exists" == "True" ]]; then
-            selected_cloud="$target_cloud"
-        else
-            echo "⚠️  Cloud '$target_cloud' not found in clouds configuration."
-            return 1
-        fi
-    else
-        selected_cloud=$(python3 "$_openstack_plugin_helper" list-keys | \
-            fzf --height 60% --reverse --cycle --border rounded \
-                --prompt="󱇩 Select OpenStack Cloud: " \
-                --preview "python3 '$_openstack_plugin_helper' preview {}" \
-                --preview-window=right:55%)
-    fi
-
-    # 2. If selection was canceled (Ctrl-C / ESC), exit cleanly without activating venv
-    if [[ -z "$selected_cloud" ]]; then
-        echo "🚫 Canceled."
-        return 0
-    fi
-
-    # 3. Activate OS venv if present; otherwise allow a globally installed `openstack` CLI
+    # 1. Activate OS venv FIRST so op-helper.py uses the venv's Python/PyYAML
+    #    (fall back to a globally installed `openstack` CLI if no venv exists)
     if [[ -f "$os_venv/bin/activate" ]]; then
         # Deactivate any existing non-openstack venv first to prevent PATH pollution
         if [[ -n "$VIRTUAL_ENV" && "$VIRTUAL_ENV" != "$os_venv" ]]; then
@@ -360,10 +360,45 @@ openv() {
             export VIRTUAL_ENV_DISABLE_PROMPT=1
             # shellcheck disable=SC1091
             source "$os_venv/bin/activate"
+            activated_venv=1
         fi
     elif ! command -v openstack >/dev/null 2>&1; then
         echo "󱄊 Error: Neither 'openstack' CLI nor virtual environment at $os_venv was found. Run: uv venv $os_venv --python 3.12"
         return 1
+    fi
+
+    local py_bin
+    py_bin="$(_openstack_plugin_python)"
+
+    # 2. Select cloud (via argument or interactively through fzf)
+    if [[ -n "$target_cloud" ]]; then
+        # Safe check using sys.argv[2] in helper script (prevents code injection)
+        local exists
+        exists=$("$py_bin" "$_openstack_plugin_helper" check-key "$target_cloud")
+        if [[ "$exists" == "True" ]]; then
+            selected_cloud="$target_cloud"
+        else
+            echo "⚠️  Cloud '$target_cloud' not found in clouds configuration."
+            if (( activated_venv )); then
+                _openstack_deactivate_venv
+            fi
+            return 1
+        fi
+    else
+        selected_cloud=$("$py_bin" "$_openstack_plugin_helper" list-keys | \
+            fzf --height 60% --reverse --cycle --border rounded \
+                --prompt="󱇩 Select OpenStack Cloud: " \
+                --preview "'$py_bin' '$_openstack_plugin_helper' preview {}" \
+                --preview-window=right:55%)
+    fi
+
+    # 3. If selection was canceled (Ctrl-C / ESC), roll back newly activated venv and exit cleanly
+    if [[ -z "$selected_cloud" ]]; then
+        if (( activated_venv )); then
+            _openstack_deactivate_venv
+        fi
+        echo "🚫 Canceled."
+        return 0
     fi
 
     # 4. Set OS_CLOUD environment variable
@@ -379,7 +414,7 @@ _openv_complete() {
     # direct reference shellcheck can see), and zsh's `arr=($(...))` splits
     # on IFS in array-assignment context by default, unlike bash — the
     # mapfile/read -a suggestion doesn't apply here.
-    clouds=($(python3 "$_openstack_plugin_helper" list-keys 2>/dev/null))
+    clouds=($("$(_openstack_plugin_python)" "$_openstack_plugin_helper" list-keys 2>/dev/null))
     _describe 'OpenStack Cloud' clouds
 }
 compdef _openv_complete openv 2>/dev/null
@@ -388,14 +423,8 @@ compdef _openv_complete openv 2>/dev/null
 opexit() {
     local os_venv
     os_venv="$(_openstack_plugin_venv)"
-    if [[ "$VIRTUAL_ENV" == "$os_venv" ]] && command -v deactivate >/dev/null 2>&1; then
-        deactivate
-        if [[ "${_openstack_had_venv_disable_prompt:-0}" == "1" ]]; then
-            export VIRTUAL_ENV_DISABLE_PROMPT="$_openstack_prev_venv_disable_prompt"
-        else
-            unset VIRTUAL_ENV_DISABLE_PROMPT
-        fi
-        unset _openstack_had_venv_disable_prompt _openstack_prev_venv_disable_prompt
+    if [[ "$VIRTUAL_ENV" == "$os_venv" ]]; then
+        _openstack_deactivate_venv
     fi
     unset OS_CLOUD
     echo "󱇩 OpenStack environment cleared."
@@ -414,7 +443,7 @@ opwho() {
     echo "🐍 Active Venv   : ${VIRTUAL_ENV:-None}"
     echo ""
 
-    python3 "$_openstack_plugin_helper" who "$OS_CLOUD"
+    "$(_openstack_plugin_python)" "$_openstack_plugin_helper" who "$OS_CLOUD"
 }
 alias opstatus='opwho'
 
@@ -437,7 +466,7 @@ opcheck() {
 
 # --- List all configured OpenStack clouds ---
 opls() {
-    python3 "$_openstack_plugin_helper" list-table
+    "$(_openstack_plugin_python)" "$_openstack_plugin_helper" list-table
 }
 alias opclouds='opls'
 

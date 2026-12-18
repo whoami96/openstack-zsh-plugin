@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +139,76 @@ class TestOpenstackZshPlugin(unittest.TestCase):
             "SSH_ARGS:-i /tmp/key.pem -o IdentitiesOnly=yes -p 2222 admin@203.0.113.42",
             res.stdout,
         )
+
+    def _setup_venv_only_pyyaml_env(self):
+        """Creates a fake system python3 without PyYAML and a venv python3 with PyYAML."""
+        sys_bin = self.tmp_path / "sys_bin"
+        sys_bin.mkdir()
+        no_yaml_py = sys_bin / "python3"
+        # `-S` skips site-packages, simulating system python3 without PyYAML
+        no_yaml_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S "$@"\n', encoding="utf-8")
+        no_yaml_py.chmod(0o755)
+
+        venv_dir = self.tmp_path / "home" / ".config" / "openstack" / ".venv"
+        venv_bin = venv_dir / "bin"
+        venv_bin.mkdir(parents=True)
+        venv_py = venv_bin / "python3"
+        venv_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        venv_py.chmod(0o755)
+
+        (venv_bin / "activate").write_text(
+            f'export _OLD_PATH="$PATH"\n'
+            f'export VIRTUAL_ENV="{venv_dir}"\n'
+            f'export PATH="{venv_bin}:$PATH"\n'
+            'deactivate() { export PATH="$_OLD_PATH"; unset VIRTUAL_ENV _OLD_PATH; }\n',
+            encoding="utf-8",
+        )
+
+        return {
+            **self.base_env,
+            "PATH": f"{sys_bin}:{os.environ.get('PATH', '')}",
+        }
+
+    def test_startup_pyyaml_check_uses_venv_python(self):
+        env = self._setup_venv_only_pyyaml_env()
+        res = run_zsh(f'source "{PLUGIN}"', env_overrides=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("PyYAML not installed", res.stderr)
+
+    def test_openv_works_when_pyyaml_only_in_venv(self):
+        env = self._setup_venv_only_pyyaml_env()
+        script = f"""
+            source "{PLUGIN}"
+            openv demo-prod
+            echo "CLOUD=$OS_CLOUD VENV=$VIRTUAL_ENV"
+        """
+        res = run_zsh(script, env_overrides=env)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("CLOUD=demo-prod", res.stdout)
+        self.assertIn(".config/openstack/.venv", res.stdout)
+
+    def test_opls_works_when_pyyaml_only_in_venv(self):
+        env = self._setup_venv_only_pyyaml_env()
+        script = f"""
+            source "{PLUGIN}"
+            opls
+        """
+        res = run_zsh(script, env_overrides=env)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("demo-prod", res.stdout)
+
+    def test_openv_cancel_rolls_back_newly_activated_venv(self):
+        env = self._setup_venv_only_pyyaml_env()
+        script = f"""
+            source "{PLUGIN}"
+            fzf() {{ return 130; }}
+            openv
+            echo "VENV=${{VIRTUAL_ENV:-NONE}} CLOUD=${{OS_CLOUD:-NONE}}"
+        """
+        res = run_zsh(script, env_overrides=env)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("Canceled.", res.stdout)
+        self.assertIn("VENV=NONE CLOUD=NONE", res.stdout)
 
 
 if __name__ == "__main__":
